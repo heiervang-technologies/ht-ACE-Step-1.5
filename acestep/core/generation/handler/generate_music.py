@@ -55,6 +55,37 @@ class GenerateMusicMixin:
     orchestration flow.
     """
 
+    def _resolve_repaint_ramp_frames(
+        self,
+        repaint_ramp_sec: float,
+        processed_src_audio,
+        repainting_start: Optional[float],
+        task_type: str,
+    ) -> int:
+        """Convert a soft-seam ramp length to latent frames (25 Hz).
+
+        The ramp lies inside the repaint span right after ``repainting_start``
+        and injects the source with a falling number of steps, so it is only
+        meaningful where real source audio exists. It is clamped to the source
+        audio that follows ``repainting_start``; past that the source is zero
+        padding and injecting it would pull the output towards silence.
+        """
+        if task_type != "repaint" or not repaint_ramp_sec or repaint_ramp_sec <= 0:
+            return 0
+        if processed_src_audio is None:
+            return 0
+        start = max(0.0, float(repainting_start or 0.0))
+        src_sec = processed_src_audio.shape[-1] / self.sample_rate
+        usable = max(0.0, src_sec - start)
+        ramp_sec = min(float(repaint_ramp_sec), usable)
+        if ramp_sec < float(repaint_ramp_sec):
+            logger.warning(
+                "[generate_music] repaint_ramp_sec {:.2f}s clamped to {:.2f}s: only that much "
+                "source audio follows repainting_start={:.2f}s.",
+                repaint_ramp_sec, ramp_sec, start,
+            )
+        return int(round(ramp_sec * 25))
+
     def _verify_decoder_device_dtype(self) -> None:
         """Ensure all decoder parameters are on ``self.device`` and ``self.dtype``.
 
@@ -223,6 +254,7 @@ class GenerateMusicMixin:
         repaint_wav_crossfade_sec: float = 0.0,
         repaint_mode: str = "balanced",
         repaint_strength: float = 0.5,
+        repaint_ramp_sec: float = 0.0,
         progress=None,
     ) -> Dict[str, Any]:
         """Generate audio from text/reference inputs and return response payload.
@@ -320,10 +352,15 @@ class GenerateMusicMixin:
                 return audio_error
 
             # Cover/repaint/lego/extract: lock duration to source audio.
+            # Repaint/lego that outpaints past the end of the source produce
+            # repainting_end seconds of audio, so the duration hint given to the
+            # DiT must cover that, not just the (possibly short) source clip.
             if processed_src_audio is not None and task_type in (
                 "cover", "repaint", "lego", "extract",
             ):
                 audio_duration = processed_src_audio.shape[-1] / self.sample_rate
+                if task_type in ("repaint", "lego") and repainting_end is not None:
+                    audio_duration = max(audio_duration, float(repainting_end))
 
             service_inputs = self._prepare_generate_music_service_inputs(
                 actual_batch_size=actual_batch_size,
@@ -354,6 +391,12 @@ class GenerateMusicMixin:
             injection_ratio, resolved_cf_frames, resolved_wav_cf = (
                 _resolve_repaint_config(repaint_mode, repaint_strength)
             )
+            ramp_frames = self._resolve_repaint_ramp_frames(
+                repaint_ramp_sec=repaint_ramp_sec,
+                processed_src_audio=processed_src_audio,
+                repainting_start=repainting_start,
+                task_type=task_type,
+            )
 
             service_run = self._run_generate_music_service_with_progress(
                 progress=progress,
@@ -382,6 +425,7 @@ class GenerateMusicMixin:
                 dcw_wavelet=dcw_wavelet,
                 repaint_crossfade_frames=resolved_cf_frames,
                 repaint_injection_ratio=injection_ratio,
+                repaint_ramp_frames=ramp_frames,
             )
             outputs = service_run["outputs"]
             infer_steps_for_progress = service_run["infer_steps_for_progress"]

@@ -545,8 +545,27 @@
         <div class="control-group">
             <label>Context Prefill (s)</label>
             <div class="range-row">
-                <input type="range" id="contextDuration" min="2" max="30" step="1" value="3">
-                <span class="range-val" id="contextDurationVal">3</span>
+                <input type="range" id="contextDuration" min="2" max="30" step="1" value="10">
+                <span class="range-val" id="contextDurationVal">10</span>
+            </div>
+        </div>
+
+        <div class="control-group">
+            <label>Seam Ramp (s) — end of the context the model may rewrite; crossfaded on playback</label>
+            <div class="range-row">
+                <input type="range" id="seamRamp" min="0" max="8" step="0.5" value="3">
+                <span class="range-val" id="seamRampVal">3.0</span>
+            </div>
+        </div>
+
+        <div class="control-group">
+            <div class="checkbox-group">
+                <input type="checkbox" id="strictHold" checked>
+                <label for="strictHold">Strict context hold (repaint_mode=conservative)</label>
+            </div>
+            <div class="checkbox-group">
+                <input type="checkbox" id="lockMeta" checked>
+                <label for="lockMeta">Lock BPM + key from first segment</label>
             </div>
         </div>
 
@@ -759,6 +778,10 @@
         endGuard:         $('endGuard'),
         endGuardVal:      $('endGuardVal'),
         audioInfluence:   $('audioInfluence'),
+        seamRamp:         $('seamRamp'),
+        seamRampVal:      $('seamRampVal'),
+        strictHold:       $('strictHold'),
+        lockMeta:         $('lockMeta'),
         audioInfluenceVal:$('audioInfluenceVal'),
         bpm:            $('bpm'),
         keyScale:       $('keyScale'),
@@ -806,6 +829,7 @@
     }
     wireSlider(dom.segDuration,   dom.segDurationVal,   v => v);
     wireSlider(dom.contextDuration, dom.contextDurationVal, v => v);
+    wireSlider(dom.seamRamp,     dom.seamRampVal,      v => parseFloat(v).toFixed(1));
     wireSlider(dom.endGuard,     dom.endGuardVal,      v => v);
     wireSlider(dom.audioInfluence, dom.audioInfluenceVal, v => parseFloat(v).toFixed(2));
     wireSlider(dom.infSteps,      dom.infStepsVal,      v => v);
@@ -951,6 +975,20 @@
 
             /** Pre-allocated frequency data buffer (set when analyser is created) */
             this._freqData = null;
+
+            /** BPM / key taken from the first segment when "lock" is on and the fields are blank. */
+            this.lockedBpm = null;
+            this.lockedKey = null;
+        }
+
+        /**
+         * Timeline duration of a segment. A segment's buffer starts with `lead`
+         * seconds of seam ramp that overlap the previous segment (crossfaded),
+         * so its own span on the timeline excludes them.
+         */
+        _segDur(seg) {
+            if (seg.audioBuffer) return seg.audioBuffer.duration - (seg.lead || 0);
+            return seg.endTime - seg.startTime;
         }
 
         // ============================================================
@@ -978,11 +1016,27 @@
 
             // Create AudioContext on first user gesture
             if (!this.audioCtx) {
-                this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                // Match ACE-Step's native 48 kHz so decode and the uploaded
+                // context are not resampled 48k -> device rate -> 48k every segment.
+                const Ctx = window.AudioContext || window.webkitAudioContext;
+                try {
+                    this.audioCtx = new Ctx({ sampleRate: 48000, latencyHint: 'playback' });
+                } catch (_e) {
+                    this.audioCtx = new Ctx();
+                }
                 this.masterGain = this.audioCtx.createGain();
+                // Segments arrive un-normalized (enable_normalization=false) so the
+                // level is continuous across seams; one master limiter catches peaks.
+                this.limiter = this.audioCtx.createDynamicsCompressor();
+                this.limiter.threshold.value = -1.5;
+                this.limiter.knee.value = 0;
+                this.limiter.ratio.value = 20;
+                this.limiter.attack.value = 0.002;
+                this.limiter.release.value = 0.15;
                 this.analyser = this.audioCtx.createAnalyser();
                 this.analyser.fftSize = 256;
-                this.masterGain.connect(this.analyser);
+                this.masterGain.connect(this.limiter);
+                this.limiter.connect(this.analyser);
                 this.analyser.connect(this.audioCtx.destination);
                 this._applyVolume();
                 log('AudioContext created (' + this.audioCtx.sampleRate + ' Hz)', 'log-info');
@@ -1059,14 +1113,14 @@
             const tailFrames = Math.min(Math.round(tailSeconds * sr), buffer.length);
             const startFrame = buffer.length - tailFrames;
 
-            // Build interleaved PCM16
+            // Build interleaved 32-bit float PCM: no clipping or requantization
+            // of un-normalized audio before it goes back to the model.
             const samples = tailFrames * channels;
-            const pcmData = new Int16Array(samples);
+            const pcmData = new Float32Array(samples);
             for (let ch = 0; ch < channels; ch++) {
                 const chData = buffer.getChannelData(ch);
                 for (let i = 0; i < tailFrames; i++) {
-                    const s = Math.max(-1, Math.min(1, chData[startFrame + i]));
-                    pcmData[i * channels + ch] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                    pcmData[i * channels + ch] = chData[startFrame + i];
                 }
             }
 
@@ -1080,15 +1134,15 @@
             writeStr(8, 'WAVE');
             writeStr(12, 'fmt ');
             view.setUint32(16, 16, true);       // chunk size
-            view.setUint16(20, 1, true);         // PCM
+            view.setUint16(20, 3, true);         // IEEE float
             view.setUint16(22, channels, true);
             view.setUint32(24, sr, true);
-            view.setUint32(28, sr * channels * 2, true); // byte rate
-            view.setUint16(32, channels * 2, true);      // block align
-            view.setUint16(34, 16, true);        // bits per sample
+            view.setUint32(28, sr * channels * 4, true); // byte rate
+            view.setUint16(32, channels * 4, true);      // block align
+            view.setUint16(34, 32, true);        // bits per sample
             writeStr(36, 'data');
             view.setUint32(40, pcmData.byteLength, true);
-            new Int16Array(wavBuf, 44).set(pcmData);
+            new Float32Array(wavBuf, 44).set(pcmData);
 
             return new Blob([wavBuf], { type: 'audio/wav' });
         }
@@ -1112,12 +1166,22 @@
             const isRepaint = ctxBlob !== null;
             const endGuard = parseInt(dom.endGuard.value, 10);
             const coverStrength = parseFloat(dom.audioInfluence.value);
+            // Seam ramp: the last `ramp` seconds of the context are inside the
+            // repaint span; the server fades source injection out across them.
+            // Keep at least 1 s of hard-held context in front of the ramp.
+            const ramp = isRepaint
+                ? Math.max(0, Math.min(parseFloat(dom.seamRamp.value) || 0, contextDur - 1))
+                : 0;
+            const holdDur = contextDur - ramp;
+            const repaintMode = dom.strictHold.checked ? 'conservative' : 'balanced';
+            if (!params.bpm && this.lockedBpm) params.bpm = this.lockedBpm;
+            if (!params.key_scale && this.lockedKey) params.key_scale = this.lockedKey;
 
             // Total audio duration includes end guard buffer (discarded to prevent endings)
             const genDur = params.audio_duration + endGuard;
             const totalDur = isRepaint ? contextDur + genDur : genDur;
 
-            log(`[Seg #${segIndex}] ${isRepaint ? 'Repaint' : 'Text2Music'} (${isRepaint ? contextDur + 's ctx + ' : ''}${params.audio_duration}s play + ${endGuard}s guard = ${totalDur}s total, cover_strength=${coverStrength.toFixed(2)})`, 'log-gen');
+            log(`[Seg #${segIndex}] ${isRepaint ? 'Repaint' : 'Text2Music'} (${isRepaint ? `${contextDur}s ctx (${holdDur}s held + ${ramp}s ramp) + ` : ''}${params.audio_duration}s play + ${endGuard}s guard = ${totalDur}s total, cover_strength=${coverStrength.toFixed(2)})`, 'log-gen');
             setPipelineStage('generating');
 
             // --- 1. Release task ---
@@ -1130,8 +1194,11 @@
                 fd.append('lyrics', params.lyrics);
                 fd.append('audio_duration', totalDur);
                 fd.append('task_type', 'repaint');
-                fd.append('repainting_start', contextDur);
+                fd.append('repainting_start', holdDur);
                 fd.append('repainting_end', totalDur);
+                fd.append('repaint_mode', repaintMode);
+                fd.append('repaint_ramp_sec', ramp);
+                fd.append('enable_normalization', 'false');
                 fd.append('audio_cover_strength', coverStrength);
                 fd.append('inference_steps', params.inference_steps);
                 fd.append('guidance_scale', params.guidance_scale);
@@ -1159,6 +1226,7 @@
                     batch_size:          1,
                     audio_format:        'wav',
                     vocal_language:      params.vocal_language,
+                    enable_normalization: false,
                 };
                 if (params.negative_prompt) body.lm_negative_prompt = params.negative_prompt;
                 if (params.bpm) body.bpm = params.bpm;
@@ -1209,7 +1277,9 @@
             // Context prefix: kept as ground truth by diffusion mask (repaint only)
             // End guard tail: discarded to prevent the model's natural song ending
             const sr = fullBuffer.sampleRate;
-            const trimStart = isRepaint ? Math.round(contextDur * sr) : 0;
+            // Playback starts where the ramp starts; the ramp seconds are the
+            // crossfade lead that overlaps the end of the previous segment.
+            const trimStart = isRepaint ? Math.round(holdDur * sr) : 0;
             const trimEnd = endGuard > 0 ? Math.round(endGuard * sr) : 0;
             const playFrames = fullBuffer.length - trimStart - trimEnd;
 
@@ -1223,7 +1293,7 @@
                     playbackBuffer.copyToChannel(src.subarray(trimStart, trimStart + playFrames), ch);
                 }
                 const parts = [];
-                if (trimStart > 0) parts.push(`${contextDur}s ctx`);
+                if (trimStart > 0) parts.push(`${holdDur}s held ctx`);
                 if (trimEnd > 0) parts.push(`${endGuard}s guard`);
                 log(`[Seg #${segIndex}] Trimmed ${parts.join(' + ')} → ${(playFrames / sr).toFixed(1)}s playback`, 'log-info');
             }
@@ -1245,7 +1315,16 @@
                 }
             }
 
-            log(`[Seg #${segIndex}] Ready (${playbackBuffer.duration.toFixed(1)}s, BPM=${metas.bpm || '?'}, Key=${metas.keyscale || '?'})`, 'log-success');
+            log(`[Seg #${segIndex}] Ready (${(playbackBuffer.duration - ramp).toFixed(1)}s + ${ramp}s crossfade lead, BPM=${metas.bpm || '?'}, Key=${metas.keyscale || '?'})`, 'log-success');
+
+            if (dom.lockMeta.checked && !this.lockedBpm && !this.lockedKey) {
+                const bpm = parseInt(metas.bpm, 10);
+                if (!dom.bpm.value && bpm > 0) this.lockedBpm = bpm;
+                if (!dom.keyScale.value && metas.keyscale && metas.keyscale !== 'N/A') this.lockedKey = metas.keyscale;
+                if (this.lockedBpm || this.lockedKey) {
+                    log(`Locked ${this.lockedBpm ? 'BPM=' + this.lockedBpm : ''} ${this.lockedKey ? 'Key=' + this.lockedKey : ''} for the rest of the set`, 'log-info');
+                }
+            }
             setPipelineStage('ready');
 
             const segment = {
@@ -1253,7 +1332,8 @@
                 prompt: params.prompt,
                 lyrics: params.lyrics,
                 playableBuffer,  // Full minus end guard (for extracting next context)
-                audioBuffer: playbackBuffer,  // Trimmed buffer for playback
+                audioBuffer: playbackBuffer,  // Trimmed buffer for playback (starts with `lead`)
+                lead: ramp,                   // seconds of crossfade lead at the buffer start
                 metas,
                 source: null,
                 gainNode: null,
@@ -1262,7 +1342,7 @@
             };
 
             // Compute waveform peaks for the timeline bar
-            this.waveformPeaks.set(segIndex, this._computePeaks(playbackBuffer));
+            this.waveformPeaks.set(segIndex, this._computePeaks(playbackBuffer, ramp));
             this.generatingPlaceholder = null;
             this._updateFooter();
 
@@ -1334,37 +1414,18 @@
 
         /**
          * Schedule a segment for gapless playback at a specific AudioContext time.
-         * Since repaint provides model-level continuity, no crossfade envelopes
-         * are needed — segments play back-to-back seamlessly.
+         * Back-to-back segments overlap by the new segment's seam-ramp lead and
+         * are crossfaded across it (see _startSource).
          *
          * @param {object} segment
          * @param {number} startTime  AudioContext time to begin playback.
          */
         _scheduleSegment(segment, startTime) {
-            const source = this.audioCtx.createBufferSource();
-            source.buffer = segment.audioBuffer;
-
-            const gainNode = this.audioCtx.createGain();
-            source.connect(gainNode);
-            gainNode.connect(this.masterGain);
-
-            const dur = segment.audioBuffer.duration;
-            const endTime = startTime + dur;
-
-            // Constant gain — no crossfade needed
-            gainNode.gain.setValueAtTime(1, startTime);
-
-            source.start(startTime);
-
-            segment.source = source;
-            segment.gainNode = gainNode;
-            segment.startTime = startTime;
-            segment.endTime = endTime;
-
-            // When segment finishes, clean up
-            source.onended = () => {
-                this._cleanupOldSegments();
-            };
+            const prev = this.segments.length > 0 ? this.segments[this.segments.length - 1] : null;
+            const gapless = prev && Math.abs(prev.endTime - startTime) < 1e-3;
+            this._startSource(segment, startTime, 0, gapless ? prev : null);
+            const dur = this._segDur(segment);
+            const endTime = segment.endTime;
 
             this.segments.push(segment);
             this.currentIndex = this.segments.length - 1;
@@ -1375,6 +1436,62 @@
             this.isAtLiveEdge = true;
 
             return { startTime, endTime };
+        }
+
+        /**
+         * Start a segment's source so that its timeline span begins at `t`
+         * (`offset` seconds into the segment).
+         *
+         * With the previous segment still sounding and a seam-ramp lead, the
+         * source starts `lead` seconds early and both crossfade over the ramp
+         * with sin²/cos² curves. Those sum to 1 in amplitude, which suits the
+         * ramp: it starts as a near copy of the old audio (correlated) and is
+         * gradually rewritten. Otherwise the lead is skipped and the segment
+         * starts with a 10 ms fade-in.
+         */
+        _startSource(seg, t, offset = 0, prev = null) {
+            const ctx = this.audioCtx;
+            const lead = seg.lead || 0;
+            const source = ctx.createBufferSource();
+            source.buffer = seg.audioBuffer;
+            const gainNode = ctx.createGain();
+            source.connect(gainNode);
+            gainNode.connect(this.masterGain);
+
+            const t0 = t - lead;
+            const crossfade = prev && prev.gainNode && lead > 0 && offset === 0 && t0 >= ctx.currentTime;
+            if (crossfade) {
+                const n = 512;
+                const fadeIn = new Float32Array(n);
+                const fadeOut = new Float32Array(n);
+                for (let i = 0; i < n; i++) {
+                    const a = (i / (n - 1)) * Math.PI / 2;
+                    fadeIn[i] = Math.sin(a) ** 2;
+                    fadeOut[i] = Math.cos(a) ** 2;
+                }
+                gainNode.gain.value = 0;
+                gainNode.gain.setValueCurveAtTime(fadeIn, t0, lead);
+                prev.gainNode.gain.cancelScheduledValues(t0);
+                prev.gainNode.gain.setValueCurveAtTime(fadeOut, t0, lead);
+                source.start(t0, 0);
+            } else {
+                // No room for the ramp (late arrival, seek, underrun): short
+                // fades on both sides so the butt joint does not click.
+                if (prev && prev.gainNode && t - 0.01 >= ctx.currentTime) {
+                    prev.gainNode.gain.cancelScheduledValues(t - 0.01);
+                    prev.gainNode.gain.setValueAtTime(1, t - 0.01);
+                    prev.gainNode.gain.linearRampToValueAtTime(0, t);
+                }
+                gainNode.gain.setValueAtTime(0, t);
+                gainNode.gain.linearRampToValueAtTime(1, t + 0.01);
+                source.start(t, lead + offset);
+            }
+
+            seg.source = source;
+            seg.gainNode = gainNode;
+            seg.startTime = t - offset;  // virtual start so elapsed calc works
+            seg.endTime = t + this._segDur(seg) - offset;
+            source.onended = () => this._cleanupOldSegments();
         }
 
         /**
@@ -1405,7 +1522,7 @@
             }
 
             // Clamp offset
-            const maxOff = target.audioBuffer.duration - 0.1;
+            const maxOff = this._segDur(target) - 0.1;
             offset = Math.max(0, Math.min(offset, maxOff));
 
             log(`Skipping to segment #${targetIndex}${offset > 0 ? ` +${offset.toFixed(1)}s` : ''}`, 'log-info');
@@ -1435,23 +1552,9 @@
                 if (!seg.audioBuffer) break;  // no buffer = can't play further
 
                 const segOffset = (i === targetPos) ? offset : 0;
-                const dur = seg.audioBuffer.duration - segOffset;
-
-                const source = this.audioCtx.createBufferSource();
-                source.buffer = seg.audioBuffer;
-                const gainNode = this.audioCtx.createGain();
-                source.connect(gainNode);
-                gainNode.connect(this.masterGain);
-                gainNode.gain.setValueAtTime(1, t);
-                source.start(t, segOffset);
-
-                seg.source = source;
-                seg.gainNode = gainNode;
-                seg.startTime = t - segOffset;  // virtual start so elapsed calc works
-                seg.endTime = t + dur;
+                const prev = i > targetPos ? this.segments[i - 1] : null;
+                this._startSource(seg, t, segOffset, prev);
                 t = seg.endTime;
-
-                source.onended = () => this._cleanupOldSegments();
             }
 
             this.currentIndex = targetPos;
@@ -1485,7 +1588,7 @@
                 const timeUntilEnd = lastSeg.endTime - now;
 
                 // If next segment is ready and we are within the lookahead window, schedule it
-                if (this.nextReady && timeUntilEnd <= lookaheadWindow) {
+                if (this.nextReady && timeUntilEnd <= lookaheadWindow + (this.nextReady.lead || 0)) {
                     const nextSeg = this.nextReady;
                     this.nextReady = null;
 
@@ -1651,7 +1754,7 @@
 
             if (playing) {
                 const elapsed = now - playing.startTime;
-                const total = playing.audioBuffer ? playing.audioBuffer.duration : (playing.endTime - playing.startTime);
+                const total = this._segDur(playing);
                 dom.npTime.textContent = `${fmtTime(elapsed)} / ${fmtTime(total)}`;
                 dom.npSegNum.textContent = '#' + playing.index;
                 dom.nowPlaying.classList.remove('idle');
@@ -1707,17 +1810,18 @@
          * Compute waveform peaks from an AudioBuffer at 100 peaks/sec.
          * Takes max(abs(samples)) across all channels per time bucket.
          */
-        _computePeaks(buffer) {
+        _computePeaks(buffer, leadSec = 0) {
             const peaksPerSec = 100;
             const sr = buffer.sampleRate;
             const samplesPerPeak = Math.floor(sr / peaksPerSec);
-            const totalPeaks = Math.ceil(buffer.length / samplesPerPeak);
+            const leadFrames = Math.round(leadSec * sr);
+            const totalPeaks = Math.ceil((buffer.length - leadFrames) / samplesPerPeak);
             const peaks = new Float32Array(totalPeaks);
 
             for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
                 const data = buffer.getChannelData(ch);
                 for (let p = 0; p < totalPeaks; p++) {
-                    const start = p * samplesPerPeak;
+                    const start = leadFrames + p * samplesPerPeak;
                     const end = Math.min(start + samplesPerPeak, data.length);
                     let max = peaks[p];
                     for (let i = start; i < end; i++) {
@@ -1799,7 +1903,7 @@
                 // Past all segments — return total duration
                 let total = 0;
                 for (const seg of this.segments) {
-                    total += seg.audioBuffer ? seg.audioBuffer.duration : (seg.endTime - seg.startTime);
+                    total += this._segDur(seg);
                 }
                 return total;
             }
@@ -1808,7 +1912,7 @@
             let accumulated = 0;
             for (let i = 0; i < playingIdx; i++) {
                 const seg = this.segments[i];
-                accumulated += seg.audioBuffer ? seg.audioBuffer.duration : (seg.endTime - seg.startTime);
+                accumulated += this._segDur(seg);
             }
 
             // Add elapsed within the currently playing segment
@@ -1824,7 +1928,7 @@
         _getTotalStreamDuration() {
             let total = 0;
             for (const seg of this.segments) {
-                if (seg.audioBuffer) total += seg.audioBuffer.duration;
+                if (seg.audioBuffer) total += this._segDur(seg);
             }
             if (this.generatingPlaceholder) {
                 total += this.generatingPlaceholder.duration;
@@ -1864,7 +1968,7 @@
             const segRanges = [];
             let segTime = 0;
             for (const seg of this.segments) {
-                const dur = seg.audioBuffer ? seg.audioBuffer.duration : (seg.endTime - seg.startTime);
+                const dur = this._segDur(seg);
                 segRanges.push({
                     index: seg.index,
                     start: segTime,
@@ -2011,7 +2115,7 @@
             // Find which segment this click falls in
             let segTime = 0;
             for (const seg of this.segments) {
-                const dur = seg.audioBuffer ? seg.audioBuffer.duration : (seg.endTime - seg.startTime);
+                const dur = this._segDur(seg);
                 if (clickTime >= segTime && clickTime < segTime + dur) {
                     const offset = clickTime - segTime;
                     this.skipToSegment(seg.index, offset);
@@ -2052,7 +2156,7 @@
             let segTime = 0;
             let found = null;
             for (const seg of this.segments) {
-                const dur = seg.audioBuffer ? seg.audioBuffer.duration : (seg.endTime - seg.startTime);
+                const dur = this._segDur(seg);
                 if (hoverTime >= segTime && hoverTime < segTime + dur) {
                     const offset = hoverTime - segTime;
                     const snippet = (seg.prompt || '').slice(0, 30);
@@ -2088,7 +2192,7 @@
                 // Skip to the last segment at its current elapsed position
                 const now = this.audioCtx.currentTime;
                 const elapsed = now - last.startTime;
-                if (elapsed >= 0 && elapsed < last.audioBuffer.duration) {
+                if (elapsed >= 0 && elapsed < this._segDur(last)) {
                     // Already playing — just mark as live edge
                     return;
                 }

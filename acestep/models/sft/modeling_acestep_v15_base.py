@@ -1568,6 +1568,32 @@ def _repaint_step_injection(xt, clean_src, mask, t_next, noise):
     return torch.where(m, xt, zt)
 
 
+def _repaint_frame_cutoffs(repaint_mask, injection_cutoff, ramp_frames):
+    """Per-frame injection step cutoffs with a monotonic ramp into each repaint span.
+
+    Preserved frames keep ``injection_cutoff``. The first ``ramp_frames`` frames
+    of each repaint span get a cutoff that falls linearly from ``injection_cutoff``
+    towards 0, so the source pins them for fewer steps the further they sit from
+    the preserved audio. Remaining repaint frames get 0 (free generation).
+
+    Returns a float tensor [B, T]; a frame is injected at step ``i`` when
+    ``i < cutoff``.
+    """
+    cut = (~repaint_mask).to(torch.float32) * float(injection_cutoff)
+    if ramp_frames <= 0 or injection_cutoff <= 0:
+        return cut
+    pos = torch.arange(ramp_frames, device=repaint_mask.device, dtype=torch.float32)
+    ramp = float(injection_cutoff) * (1.0 - (pos + 0.5) / ramp_frames)
+    for b in range(repaint_mask.shape[0]):
+        row = repaint_mask[b]
+        starts = torch.nonzero(row[1:] & ~row[:-1], as_tuple=False).squeeze(-1) + 1
+        for s in starts.tolist():
+            span = row[s:s + ramp_frames].long().cumprod(0)
+            n = int(span.sum().item())
+            cut[b, s:s + n] = ramp[:n]
+    return cut
+
+
 def _repaint_boundary_blend(x_gen, clean_src, mask, cf_frames):
     """Blend generated latents with source at repaint boundaries."""
     soft = mask.float().clone()
@@ -1867,6 +1893,7 @@ class AceStepConditionGenerationModel(AceStepPreTrainedModel):
         clean_src_latents: Optional[torch.FloatTensor] = None,
         repaint_crossfade_frames: int = 10,
         repaint_injection_ratio: float = 0.5,
+        repaint_ramp_frames: int = 0,
         sampler_mode: str = "euler",
         velocity_norm_threshold: float = 0.0,
         velocity_ema_factor: float = 0.0,
@@ -2165,7 +2192,14 @@ class AceStepConditionGenerationModel(AceStepPreTrainedModel):
                 prev_vt = vt
 
                 injection_cutoff = round(repaint_injection_ratio * infer_steps)
-                if repaint_mask is not None and clean_src_latents is not None and step_idx < injection_cutoff:
+                if repaint_mask is not None and clean_src_latents is not None and repaint_ramp_frames > 0:
+                    # Soft seam: per-frame cutoffs ramp from the preserved region into the repaint span.
+                    frame_cutoffs = _repaint_frame_cutoffs(repaint_mask, injection_cutoff, repaint_ramp_frames)
+                    keep_generated = ~(frame_cutoffs > step_idx)
+                    xt = _repaint_step_injection(
+                        xt, clean_src_latents, keep_generated, t_after_step, noise,
+                    )
+                elif repaint_mask is not None and clean_src_latents is not None and step_idx < injection_cutoff:
                     xt = _repaint_step_injection(
                         xt, clean_src_latents, repaint_mask, t_after_step, noise,
                     )

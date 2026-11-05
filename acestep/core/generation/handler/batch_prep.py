@@ -98,6 +98,10 @@ class BatchPrepMixin:
         calculated_duration = None
         if processed_src_audio is not None:
             calculated_duration = processed_src_audio.shape[-1] / 48000.0
+            # Outpainting (repaint/lego past the source end) generates more than
+            # the source; the caller passes that full length as audio_duration.
+            if audio_duration is not None and float(audio_duration) > calculated_duration:
+                calculated_duration = float(audio_duration)
         elif audio_duration is not None and float(audio_duration) > 0:
             calculated_duration = float(audio_duration)
 

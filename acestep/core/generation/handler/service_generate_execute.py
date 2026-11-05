@@ -77,6 +77,7 @@ class ServiceGenerateExecuteMixin:
         timesteps: Optional[List[float]],
         repaint_crossfade_frames: int = 10,
         repaint_injection_ratio: float = 0.5,
+        repaint_ramp_frames: int = 0,
         sampler_mode: str = "euler",
         velocity_norm_threshold: float = 0.0,
         velocity_ema_factor: float = 0.0,
@@ -127,6 +128,9 @@ class ServiceGenerateExecuteMixin:
             "dcw_high_scaler": dcw_high_scaler,
             "dcw_wavelet": dcw_wavelet,
         }
+        if repaint_ramp_frames > 0:
+            # Only sent when used, so model code without ramp support keeps working.
+            kwargs["repaint_ramp_frames"] = int(repaint_ramp_frames)
         if timesteps is not None:
             kwargs["timesteps"] = torch.tensor(timesteps, dtype=torch.float32, device=self.device)
         return kwargs

@@ -81,6 +81,21 @@ class GenerateMusicRequest(BaseModel):
         le=1.0,
         description="Balanced-mode repaint intensity: 0.0=conservative (max source preservation), 1.0=aggressive (pure diffusion). Only used in balanced mode.",
     )
+    repaint_ramp_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Soft seam for repaint: seconds after repainting_start over which source "
+        "injection fades out step by step. Must lie inside the source audio (clamped). 0 = hard edge.",
+    )
+    enable_normalization: bool = Field(
+        default=True,
+        description="Peak-normalize each output to normalization_db. Disable for streaming "
+        "clients that stitch segments and want consistent level across seams.",
+    )
+    normalization_db: float = Field(
+        default=-1.0,
+        description="Peak target in dBFS when enable_normalization is true.",
+    )
     analysis_only: bool = False
     full_analysis_only: bool = False
     extract_codes_only: bool = False

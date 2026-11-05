@@ -43,6 +43,7 @@ class GenerateMusicExecuteMixin:
         dcw_wavelet: str = "haar",
         repaint_crossfade_frames: int = 10,
         repaint_injection_ratio: float = 0.5,
+        repaint_ramp_frames: int = 0,
     ) -> Dict[str, Any]:
         """Invoke ``service_generate`` while maintaining background progress estimation.
 
@@ -101,6 +102,7 @@ class GenerateMusicExecuteMixin:
                     chunk_mask_modes=service_inputs.get("chunk_mask_modes_batch"),
                     repaint_crossfade_frames=repaint_crossfade_frames,
                     repaint_injection_ratio=repaint_injection_ratio,
+                    repaint_ramp_frames=repaint_ramp_frames,
                 )
             except Exception as exc:
                 _error["exc"] = exc

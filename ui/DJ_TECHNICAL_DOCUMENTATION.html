@@ -167,7 +167,7 @@
 <ul>
   <li><strong>Zero-dependency</strong> &mdash; no build tools, frameworks, or external JS libraries. Pure vanilla HTML/CSS/JS.</li>
   <li><strong>Single-file</strong> &mdash; everything in one HTML file for easy deployment (just serve it from any HTTP server).</li>
-  <li><strong>Model-level continuity</strong> &mdash; uses ACE-Step's <em>repaint</em> task type for seamless audio continuation at the diffusion model level, not crossfade hacks.</li>
+  <li><strong>Model-level continuity</strong> &mdash; uses ACE-Step's <em>repaint</em> task type for continuation at the diffusion model level, plus a soft seam: the last few seconds of the context are a ramp the model may rewrite, and playback crossfades across it.</li>
   <li><strong>Infinite playback</strong> &mdash; segments are generated in a pipeline, one ahead of playback, with automatic buffer underrun recovery.</li>
 </ul>
 
@@ -253,7 +253,8 @@
 
  1. Extract last <em>10s</em> of previous playable audio as WAV
  2. Upload as <em>ctx_audio</em> to /release_task with task_type=repaint
- 3. Diffusion model uses context as ground truth (masked region)
+ 3. Held context (repaint_mode=conservative) is re-injected on every step; the seam ramp
+    after it is re-injected on fewer and fewer steps (repaint_ramp_sec)
  4. Model generates <em>new audio</em> that naturally continues from context
  5. Trim: remove context prefix + end guard tail
  6. Result: seamless playback buffer that flows from previous segment
@@ -263,9 +264,10 @@
 
 <table>
   <tr><th>Parameter</th><th>UI Control</th><th>Effect</th></tr>
-  <tr><td><code>context_duration</code></td><td>Context Prefill slider</td><td>Seconds of previous audio used as context. More = better continuity, slower generation.</td></tr>
+  <tr><td><code>context_duration</code></td><td>Context Prefill slider</td><td>Seconds of previous audio used as context (default 10). More = better continuity, slower generation.</td></tr>
+  <tr><td><code>repaint_ramp_sec</code></td><td>Seam Ramp slider</td><td>Last N seconds of the context: inside the repaint span, source injection fades out across it, and playback crossfades the previous segment into the new one over it.</td></tr>
   <tr><td><code>end_guard</code></td><td>End Guard slider</td><td>Extra seconds generated at the tail then discarded. Prevents the model from writing a "song ending" at the cutoff point.</td></tr>
-  <tr><td><code>weirdness</code></td><td>Weirdness slider</td><td>Maps inversely to <code>audio_cover_strength</code>. 0% = faithful continuation, 100% = creative drift.</td></tr>
+  <tr><td><code>audio_cover_strength</code></td><td>Audio Influence slider</td><td>Below 1.0 the DiT stops seeing the context for the last steps. Lower = more drift, not a softer hold.</td></tr>
 </table>
 
 <div class="callout">
@@ -295,7 +297,7 @@ this._scheduleSegment(nextSeg, lastSeg.endTime);</code></pre>
                                                         <strong>Frequency Visualizer</strong>
 </div>
 
-<p>Each segment gets its own <code>BufferSourceNode</code> and <code>GainNode</code>. The gain is constant at 1.0 &mdash; no crossfade needed because repaint provides model-level continuity. All segment gain nodes feed into a shared <code>MasterGain</code> (volume control) → <code>AnalyserNode</code> (for the frequency visualizer) → <code>AudioContext.destination</code> (speakers).</p>
+<p>Each segment gets its own <code>BufferSourceNode</code> and <code>GainNode</code>. Consecutive segments overlap by the new segment's seam-ramp lead and crossfade over it with sin&sup2;/cos&sup2; curves; if the lead cannot be honoured (late arrival, seek, underrun) both sides get a 10 ms fade instead. Segments are requested with <code>enable_normalization=false</code> so level is continuous across seams. All segment gain nodes feed into a shared <code>MasterGain</code> (volume control) → limiter (<code>DynamicsCompressor</code>) → <code>AnalyserNode</code> (for the frequency visualizer) → <code>AudioContext.destination</code> (speakers).</p>
 
 <h3>Buffer Underrun Recovery</h3>
 
